@@ -13,11 +13,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Extrair e limpar
         run: |
-          file projeto.zip
-          unzip -o projeto.zip || tar -xf projeto.zip
-          rm -f projeto.zip
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "Nenhum arquivo .zip encontrado na raiz."
+            exit 0
+          fi
+          for f in "${zips[@]}"; do
+            file "$f"
+            unzip -o "$f" || tar -xf "$f"
+            rm -f "$f"
+          done
           git config user.name "GitHub Action"
           git config user.email "action@github.com"
           git add -A
-          git commit -m "Descompacta projeto.zip"
+          git commit -m "Descompacta arquivo(s) ZIP"
           git push
