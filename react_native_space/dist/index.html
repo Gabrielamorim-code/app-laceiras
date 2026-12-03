@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="en">
+  <head><script data-abacus-preview-runtime>/* Abacus mobile-app web preview runtime. Injected into the <head> of an app's Expo web export before the preview
+   serves it (mobile_web_preview.py, mobile_web_preview_patch.js); never part of a built app.
+   - React Native's Alert is a no-op on the web (react-native-web: `static alert() {}`); the publisher
+     rewrites that method to call window.__abacusPreviewAlert / __abacusPreviewPrompt, drawn here.
+   - Uncaught errors and unhandled rejections are shown instead of a blank page, with the app's recent
+     console output, and can be handed to the host (desktop iframe, ChatLLM iOS / Android) so the user
+     can ask the agent to fix them, with the minified bundle's frames turned into the app's own files and lines
+     through the export's source maps.
+   - expo-location's geocoding returns nothing on the web; the publisher points it at __abacusPreviewGeocode, which a
+     phone host (ChatLLM iOS / Android) answers with the phone's own geocoder. Elsewhere it stays empty.
+   - React Native's Share.share answers { action } as on a phone (below). */
+'use strict';
+
+var abacusPreviewRuntime = function () {
+  if (window.__abacusPreviewRuntime) {
+    return;
+  }
+  window.__abacusPreviewRuntime = true;
+
+  var MAX_LOG_LINES = 40;
+  var MAX_LINE_CHARS = 600;
+  var MAX_STACK_CHARS = 4000;
+  var logLines = [];
+  var errors = [];
+  var host = null;
+  var shadow = null;
+  var pill = null;
+
+  var hostBridge = function () {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.abacusPreview) {
+      return function (message) {
+        window.webkit.messageHandlers.abacusPreview.postMessage(message);
+      };
+    }
+    if (window.AbacusPreviewAndroid && typeof window.AbacusPreviewAndroid.postMessage === 'function') {
+      return function (message) {
+        window.AbacusPreviewAndroid.postMessage(JSON.stringify(message));
+      };
+    }
+    if (window.parent && window.parent !== window) {
+      return function (message) {
+        window.parent.postMessage(message, '*');
+      };
+    }
+    return null;
+  };
+  var send = hostBridge();
+
+  var post = function (type, payload) {
+    if (!send) {
+      return false;
+    }
+    try {
+      send({ source: 'abacus-mobile-preview', type: type, payload: payload || {} });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+
+  var nativeHost = !!((window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.abacusPreview)
+    || (window.AbacusPreviewAndroid && typeof window.AbacusPreviewAndroid.postMessage === 'function'));
+  var geocodeReplies = {};
+  var nextGeocodeId = 1;
+  window.__abacusPreviewGeocode = function (kind, query) {
+    if (!nativeHost || !query) {
+      return Promise.resolve([]);
+    }
+    return new Promise(function (resolve) {
+      var id = nextGeocodeId++;
+      var timer = setTimeout(function () {
+        delete geocodeReplies[id];
+        resolve([]);
+      }, 10000);
+      geocodeReplies[id] = function (results) {
+        clearTimeout(timer);
+        delete geocodeReplies[id];
+        resolve(Array.isArray(results) ? results : []);
+      };
+      var payload = kind === 'reverse'
+        ? { id: id, kind: kind, latitude: Number(query.latitude), longitude: Number(query.longitude) }
+        : { id: id, kind: kind, address: String(query) };
+      if (!post('geocode', payload)) {
+        geocodeReplies[id]([]);
+      }
+    });
+  };
+  window.__abacusPreviewGeocodeReply = function (id, results) {
+    var reply = geocodeReplies[id];
+    if (reply) {
+      reply(results);
+    }
+  };
+
+  var clip = function (text, limit) {
+    var value = String(text);
+    return value.length > limit ? value.slice(0, limit) + '…' : value;
+  };
+
+  var describe = function (value) {
+    if (value instanceof Error) {
+      return value.name + ': ' + value.message;
+    }
+    if (typeof value === 'string') {
+      return value;
+    }
+    try {
+      return JSON.stringify(value);
+    } catch (e) {
+      return String(value);
+    }
+  };
+
+  var captureConsole = function (level) {
+    var original = console[level];
+    console[level] = function () {
+      var parts = [];
+      for (var argIndex = 0; argIndex < arguments.length; argIndex++) {
+        parts.push(describe(arguments[argIndex]));
+      }
+      logLines.push('[' + level + '] ' + clip(parts.join(' '), MAX_LINE_CHARS));
+      if (logLines.length > MAX_LOG_LINES) {
+        logLines.shift();
+      }
+      return original.apply(console, arguments);
+    };
+  };
+  ['log', 'info', 'warn', 'error'].forEach(captureConsole);
+
+  var css = [
+    ':host{all:initial}',
+    '*{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}',
+    '.scrim{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;z-index:2147483646;padding:24px;animation:fade .12s ease-out}',
+    '@keyframes fade{from{opacity:0}to{opacity:1}}',
+    '.card{width:100%;max-width:300px;background:#f2f2f7;color:#000;border-radius:14px;overflow:hidden;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.25)}',
+    '.body{padding:18px 16px 16px}',
+    '.title{font-size:17px;font-weight:600;line-height:22px;margin:0;word-wrap:break-word}',
+    '.message{font-size:13px;line-height:18px;margin:4px 0 0;white-space:pre-wrap;word-wrap:break-word}',
+    '.input{width:100%;margin-top:12px;padding:8px 10px;font-size:15px;border:1px solid #c7c7cc;border-radius:8px;background:#fff;color:#000}',
+    '.actions{display:flex;border-top:1px solid #c7c7cc}',
+    '.actions.stacked{flex-direction:column}',
+    '.btn{flex:1;min-height:44px;padding:11px 8px;font-size:17px;color:#007aff;background:none;border:0;cursor:pointer}',
+    '.actions:not(.stacked) .btn+.btn{border-left:1px solid #c7c7cc}',
+    '.actions.stacked .btn+.btn{border-top:1px solid #c7c7cc}',
+    '.btn.cancel{font-weight:600}',
+    '.btn.destructive{color:#ff3b30}',
+    '.btn:active{background:rgba(0,0,0,.06)}',
+    '.crash{position:fixed;inset:0;z-index:2147483646;background:#fff;color:#111;display:flex;flex-direction:column;padding:max(24px,env(safe-area-inset-top)) 20px max(20px,env(safe-area-inset-bottom));overflow:hidden}',
+    '.crash h1{font-size:20px;line-height:26px;margin:8px 0 6px;font-weight:700}',
+    '.crash p{font-size:14px;line-height:20px;margin:0 0 14px;color:#444}',
+    '.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:17px;white-space:pre-wrap;word-break:break-word;background:#f4f4f5;border-radius:10px;padding:12px;margin:0 0 12px;color:#b91c1c;max-height:40vh;overflow:auto}',
+    '.mono.logs{color:#3f3f46}',
+    '.crash .mono{flex:0 1 auto;min-height:0}.crash .mono.error{max-height:none}.crash .mono.logs{max-height:28vh}',
+    '.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:auto;padding-top:8px}',
+    '.primary,.secondary{min-height:44px;padding:0 18px;border-radius:22px;font-size:15px;font-weight:600;cursor:pointer;border:0}',
+    '.primary{background:#7c3aed;color:#fff;flex:1}',
+    '.secondary{background:#ececf0;color:#111}',
+    '.pill{position:fixed;left:50%;transform:translateX(-50%);bottom:max(16px,env(safe-area-inset-bottom));z-index:2147483645;background:#1f1f23;color:#fff;border-radius:22px;padding:0 6px 0 14px;min-height:40px;display:flex;align-items:center;gap:6px;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.25);max-width:calc(100% - 32px)}',
+    '.pill span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.pill button{min-height:32px;border-radius:16px;border:0;padding:0 12px;font-size:13px;font-weight:600;cursor:pointer;background:#3f3f46;color:#fff}',
+    '.pill button.close{background:none;padding:0 8px;font-size:16px}',
+    '@media (prefers-color-scheme:dark){',
+    '.card{background:#2c2c2e;color:#fff}.actions,.actions:not(.stacked) .btn+.btn,.actions.stacked .btn+.btn{border-color:#48484a}',
+    '.btn{color:#0a84ff}.btn.destructive{color:#ff453a}.input{background:#1c1c1e;color:#fff;border-color:#48484a}',
+    '.crash{background:#111113;color:#f4f4f5}.crash p{color:#a1a1aa}.mono{background:#1c1c1f;color:#fca5a5}.mono.logs{color:#d4d4d8}',
+    '.secondary{background:#27272a;color:#f4f4f5}}'
+  ].join('');
+
+  var ensureHost = function () {
+    if (shadow) {
+      return shadow;
+    }
+    host = document.createElement('abacus-preview-ui');
+    shadow = host.attachShadow({ mode: 'open' });
+    var style = document.createElement('style');
+    style.textContent = css;
+    shadow.appendChild(style);
+    (document.body || document.documentElement).appendChild(host);
+    return shadow;
+  };
+
+  var el = function (tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  };
+
+  var dialogQueue = [];
+  var dialogOpen = false;
+
+  var showNextDialog = function () {
+    if (dialogOpen || !dialogQueue.length) {
+      return;
+    }
+    dialogOpen = true;
+    var spec = dialogQueue.shift();
+    var root = ensureHost();
+    var scrim = el('div', 'scrim');
+    var card = el('div', 'card');
+    card.setAttribute('role', 'alertdialog');
+    card.setAttribute('aria-modal', 'true');
+    var body = el('div', 'body');
+    if (spec.title) {
+      body.appendChild(el('p', 'title', spec.title));
+    }
+    if (spec.message) {
+      body.appendChild(el('p', 'message', spec.message));
+    }
+    var input = null;
+    if (spec.prompt) {
+      input = el('input', 'input');
+      input.type = spec.secure ? 'password' : 'text';
+      input.value = spec.defaultValue || '';
+      body.appendChild(input);
+    }
+    card.appendChild(body);
+    var actions = el('div', 'actions' + (spec.buttons.length > 2 ? ' stacked' : ''));
+    var close = function (button) {
+      scrim.remove();
+      dialogOpen = false;
+      if (button && typeof button.onPress === 'function') {
+        try {
+          button.onPress(input ? input.value : undefined);
+        } catch (e) {
+          setTimeout(function () {
+            throw e;
+          });
+        }
+      }
+      showNextDialog();
+    };
+    spec.buttons.forEach(function (button) {
+      var styleName = button.style === 'cancel' ? ' cancel' : button.style === 'destructive' ? ' destructive' : '';
+      var node = el('button', 'btn' + styleName, button.text || 'OK');
+      node.type = 'button';
+      node.addEventListener('click', function () {
+        close(button);
+      });
+      actions.appendChild(node);
+    });
+    card.appendChild(actions);
+    scrim.appendChild(card);
+    if (spec.cancelable) {
+      scrim.addEventListener('click', function (event) {
+        if (event.target === scrim) {
+          close(null);
+          if (typeof spec.onDismiss === 'function') {
+            spec.onDismiss();
+          }
+        }
+      });
+    }
+    root.appendChild(scrim);
+    if (input) {
+      input.focus();
+    }
+  };
+
+  window.__abacusPreviewAlert = function (title, message, buttons, options) {
+    var list = Array.isArray(buttons) && buttons.length ? buttons.slice(0, 3) : [{ text: 'OK' }];
+    var opts = options || {};
+    dialogQueue.push({ title: title, message: message, buttons: list, cancelable: !!opts.cancelable, onDismiss: opts.onDismiss });
+    showNextDialog();
+  };
+
+  window.__abacusPreviewPrompt = function (title, message, callbackOrButtons, type, defaultValue) {
+    var list;
+    if (typeof callbackOrButtons === 'function') {
+      list = [{ text: 'Cancel', style: 'cancel' }, { text: 'OK', onPress: callbackOrButtons }];
+    } else if (Array.isArray(callbackOrButtons) && callbackOrButtons.length) {
+      list = callbackOrButtons.slice(0, 3);
+    } else {
+      list = [{ text: 'Cancel', style: 'cancel' }, { text: 'OK' }];
+    }
+    dialogQueue.push({ title: title, message: message, buttons: list, prompt: true, secure: type === 'secure-text', defaultValue: defaultValue });
+    showNextDialog();
+  };
+
+  // The export's source maps (file names and lines only: the patcher strips the source text) map a frame of the minified
+  // bundle, "onClick@https://<preview>/_expo/static/js/web/entry-….js:138:3908", to "app/index.tsx:42:13". The
+  // patcher's own edits to the bundle shift columns; it lists them in the map (x_abacus_offsets).
+  var MAX_REPORT_FRAMES = 10;
+  var BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var FRAME = /^\s*(?:at\s+)?(?:(.*?)\s*(?:@|\())?(https?:\/\/[^\s()]+?\.js):(\d+):(\d+)\)?\s*$/;
+  var sourceMaps = {};
+
+  var loadSourceMap = function (url) {
+    if (!sourceMaps[url]) {
+      sourceMaps[url] = window.fetch(url + '.map').then(function (response) {
+        return response.ok ? response.json() : null;
+      }).catch(function () {
+        return null;
+      });
+    }
+    return sourceMaps[url];
+  };
+
+  var unpatchedColumn = function (map, line, column) {
+    var shift = 0;
+    (map.x_abacus_offsets || []).forEach(function (offset) {
+      if (offset[0] === line && column >= offset[1] + offset[2]) {
+        shift += offset[3];
+      }
+    });
+    return column - shift;
+  };
+
+  // line is 1-based, column 0-based; the last mapping at or before the column on that line.
+  var originalPosition = function (map, line, column) {
+    var mappings = map.mappings || '';
+    var generatedLine = 1;
+    var generatedColumn = 0;
+    var source = 0;
+    var originalLine = 0;
+    var originalColumn = 0;
+    var values = [];
+    var value = 0;
+    var shift = 0;
+    var best = null;
+    for (var index = 0; index <= mappings.length && generatedLine <= line; index++) {
+      var character = mappings.charAt(index);
+      if (character === ',' || character === ';' || character === '') {
+        if (values.length) {
+          generatedColumn += values[0];
+          if (values.length > 3) {
+            source += values[1];
+            originalLine += values[2];
+            originalColumn += values[3];
+          }
+          if (generatedLine === line && values.length > 3) {
+            if (generatedColumn > column) {
+              return best;
+            }
+            best = { source: map.sources[source], line: originalLine + 1, column: originalColumn + 1 };
+          }
+          values = [];
+        }
+        if (character === ';') {
+          generatedLine++;
+          generatedColumn = 0;
+        }
+      } else {
+        var digit = BASE64.indexOf(character);
+        value += (digit & 31) << shift;
+        if (digit & 32) {
+          shift += 5;
+        } else {
+          values.push(value & 1 ? -(value >> 1) : value >> 1);
+          value = 0;
+          shift = 0;
+        }
+      }
+    }
+    return best;
+  };
+
+  var isLibrarySource = function (source) {
+    return !source || /node_modules|__prelude__|^\u0000|^\[/.test(source);
+  };
+
+  var sourceReport = function (entry) {
+    var frames = [];
+    String(entry.stack || '').split('\n').forEach(function (text) {
+      var match = FRAME.exec(text);
+      if (match) {
+        frames.push({ name: match[1] || '', url: match[2], line: Number(match[3]), column: Number(match[4]) - 1 });
+      }
+    });
+    if (!frames.length || !window.fetch) {
+      return Promise.resolve(null);
+    }
+    var urls = [];
+    frames.forEach(function (frame) {
+      if (urls.indexOf(frame.url) < 0) {
+        urls.push(frame.url);
+      }
+    });
+    return Promise.all(urls.map(loadSourceMap)).then(function (loaded) {
+      var lines = [entry.message];
+      var libraryFrames = 0;
+      var mapped = false;
+      frames.forEach(function (frame) {
+        var map = loaded[urls.indexOf(frame.url)];
+        var position = map && originalPosition(map, frame.line, unpatchedColumn(map, frame.line, frame.column));
+        var name = /^[A-Za-z_$][\w$]{3,}$/.test(frame.name) ? ' (' + frame.name + ')' : '';
+        if (position && !isLibrarySource(position.source)) {
+          mapped = true;
+          if (lines.length <= MAX_REPORT_FRAMES) {
+            lines.push('  at ' + String(position.source).replace(/^\/+/, '').replace(/\?.*$/, '') + ':' + position.line + ':' + position.column + name);
+          }
+        } else if (position || !map) {
+          libraryFrames++;
+        }
+      });
+      if (!mapped) {
+        return null;
+      }
+      if (libraryFrames) {
+        lines.push('  … ' + libraryFrames + (libraryFrames === 1 ? ' frame' : ' frames') + ' inside libraries');
+      }
+      return lines.join('\n');
+    }).catch(function () {
+      return null;
+    });
+  };
+
+  var reportWithin = function (entry, milliseconds) {
+    return Promise.race([entry.reportReady, new Promise(function (resolve) {
+      setTimeout(resolve, milliseconds);
+    })]);
+  };
+
+  var errorReport = function (entry) {
+    return {
+      message: entry.message,
+      stack: entry.stack,
+      report: entry.report || null,
+      kind: entry.kind,
+      fatal: entry.fatal,
+      url: location.href,
+      logs: logLines.slice(-MAX_LOG_LINES)
+    };
+  };
+
+  var copyText = function (text, button) {
+    var done = function () {
+      button.textContent = 'Copied';
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () {});
+    }
+  };
+
+  var errorText = function (entry) {
+    if (entry.report) {
+      return entry.report;
+    }
+    if (entry.stack && entry.stack.indexOf(entry.message) === 0) {
+      return entry.stack;
+    }
+    return entry.message + (entry.stack ? '\n\n' + entry.stack : '');
+  };
+
+  // The error's text on screen, swapped for the app's files and lines once the source maps have answered.
+  var errorBlock = function (entry) {
+    var block = el('pre', 'mono error', clip(errorText(entry), MAX_STACK_CHARS));
+    entry.reportReady.then(function () {
+      block.textContent = clip(errorText(entry), MAX_STACK_CHARS);
+    });
+    return block;
+  };
+
+  var detailsText = function (entry) {
+    return errorText(entry) + (logLines.length ? '\n\nRecent logs:\n' + logLines.join('\n') : '');
+  };
+
+  var actionRow = function (entry, onClose) {
+    var row = el('div', 'row');
+    if (send) {
+      var ask = el('button', 'primary', 'Ask agent to fix');
+      ask.type = 'button';
+      ask.addEventListener('click', function () {
+        ask.disabled = true;
+        reportWithin(entry, 3000).then(function () {
+          post('askAgentToFix', errorReport(entry));
+          ask.textContent = 'Added to the chat box';
+        });
+      });
+      row.appendChild(ask);
+    } else {
+      var copy = el('button', 'primary', 'Copy error');
+      copy.type = 'button';
+      copy.addEventListener('click', function () {
+        copyText(detailsText(entry), copy);
+      });
+      row.appendChild(copy);
+    }
+    var reload = el('button', 'secondary', onClose ? 'Close' : 'Reload app');
+    reload.type = 'button';
+    reload.addEventListener('click', function () {
+      if (onClose) {
+        onClose();
+        post('overlay', { open: false });
+      } else {
+        location.reload();
+      }
+    });
+    row.appendChild(reload);
+    return row;
+  };
+
+  var showCrash = function (entry) {
+    var root = ensureHost();
+    if (root.querySelector('.crash')) {
+      return;
+    }
+    if (pill) {
+      pill.remove();
+      pill = null;
+    }
+    var screen = el('div', 'crash');
+    screen.setAttribute('role', 'alert');
+    screen.appendChild(el('h1', null, 'This app crashed'));
+    screen.appendChild(el('p', null, 'An error stopped the app. The agent can usually fix it from the details below.'));
+    screen.appendChild(errorBlock(entry));
+    if (logLines.length) {
+      screen.appendChild(el('pre', 'mono logs', logLines.slice(-12).join('\n')));
+    }
+    screen.appendChild(actionRow(entry, null));
+    root.appendChild(screen);
+    post('overlay', { open: true });
+  };
+
+  var showDetails = function (entry) {
+    var root = ensureHost();
+    var screen = el('div', 'crash');
+    screen.setAttribute('role', 'dialog');
+    screen.appendChild(el('h1', null, entry.kind === 'rejection' ? 'Unhandled error in the app' : 'Error in the app'));
+    screen.appendChild(el('p', null, 'The app kept running, but something went wrong.'));
+    screen.appendChild(errorBlock(entry));
+    if (logLines.length) {
+      screen.appendChild(el('pre', 'mono logs', logLines.slice(-12).join('\n')));
+    }
+    screen.appendChild(actionRow(entry, function () {
+      screen.remove();
+    }));
+    root.appendChild(screen);
+    post('overlay', { open: true });
+  };
+
+  var showPill = function (entry) {
+    var root = ensureHost();
+    if (root.querySelector('.crash')) {
+      return;
+    }
+    if (pill) {
+      pill.remove();
+    }
+    pill = el('div', 'pill');
+    pill.setAttribute('role', 'status');
+    pill.appendChild(el('span', null, errors.length > 1 ? errors.length + ' errors in the app' : 'An error occurred in the app'));
+    var view = el('button', null, 'Details');
+    view.type = 'button';
+    view.addEventListener('click', function () {
+      showDetails(entry);
+    });
+    var dismiss = el('button', 'close', '✕');
+    dismiss.type = 'button';
+    dismiss.setAttribute('aria-label', 'Dismiss');
+    dismiss.addEventListener('click', function () {
+      pill.remove();
+      pill = null;
+    });
+    pill.appendChild(view);
+    pill.appendChild(dismiss);
+    root.appendChild(pill);
+  };
+
+  var appUnmounted = function () {
+    var appRoot = document.getElementById('root');
+    return !!appRoot && appRoot.childElementCount === 0;
+  };
+
+  var record = function (kind, message, stack) {
+    if (!message || message === 'Script error.') {
+      return;
+    }
+    var entry = { kind: kind, message: clip(message, 1000), stack: stack ? clip(stack, MAX_STACK_CHARS) : '', fatal: false };
+    entry.reportReady = sourceReport(entry).then(function (report) {
+      entry.report = report;
+    });
+    errors.push(entry);
+    setTimeout(function () {
+      entry.fatal = appUnmounted();
+      post('error', errorReport(entry));
+      if (entry.fatal) {
+        showCrash(entry);
+      } else {
+        showPill(entry);
+      }
+    }, 60);
+  };
+
+  window.addEventListener('error', function (event) {
+    if (!event || (event.target && event.target !== window)) {
+      return;
+    }
+    var error = event.error;
+    record('error', error && error.message ? error.name + ': ' + error.message : event.message, error && error.stack);
+  });
+
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event && event.reason;
+    record('rejection', reason instanceof Error ? reason.name + ': ' + reason.message : describe(reason), reason && reason.stack);
+  });
+
+  // A native TextInput shrinks in a row; an <input>'s flex minimum is its intrinsic width (size=20 characters), so with
+  // a phone's larger text size a "field + button" row ran wider than the screen and the page was laid out wider than it
+  // shows, its bottom edge (fixed bars, this pill) below the visible area. Seen on a real Android phone at 115% text.
+  // Native text breaks inside a word when the word alone is wider than its column; on the web such a word (a stopwatch's
+  // "00:00:00.00" at 56px) sets the column's width instead, so a centred one hung off both edges and widened the page.
+  // react-native-web marks each outermost <Text> with dir="auto".
+  var layoutFix = document.createElement('style');
+  layoutFix.textContent = 'input, textarea { min-width: 0; } [dir="auto"]:not(input):not(textarea) { overflow-wrap: anywhere; }';
+  (document.head || document.documentElement).appendChild(layoutFix);
+
+  // The desktop pane pauses a preview nobody has used for a while (useMobilePreviewIdlePause.ts), and events inside this
+  // frame never reach its page: say that someone is using the app, at most once a minute. Phone hosts need no word.
+  if (!nativeHost && send) {
+    var lastActivityPost = 0;
+    var onActivity = function () {
+      var now = Date.now();
+      if (now - lastActivityPost >= 60000) {
+        lastActivityPost = now;
+        post('activity');
+      }
+    };
+    ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove'].forEach(function (name) {
+      window.addEventListener(name, onActivity, { capture: true, passive: true });
+    });
+  }
+
+  // React Native's Share.share resolves { action: 'sharedAction' }, and { action: 'dismissedAction' } when the sheet is
+  // closed; react-native-web returns navigator.share() as it is (undefined, a rejection on cancel), so an app reading
+  // `.action` reported a share that worked as failed. The browser's share (or the Android host's) answers in those
+  // shapes here; expo-sharing ignores the value and, as on a phone, finishes when the sheet closes.
+  if (typeof navigator.share === 'function' && !navigator.share.__abacusPreview) {
+    var browserShare = navigator.share.bind(navigator);
+    var nativeShare = function (data) {
+      return browserShare(data).then(function () {
+        return { action: 'sharedAction' };
+      }, function (error) {
+        if (error && error.name === 'AbortError') {
+          return { action: 'dismissedAction' };
+        }
+        throw error;
+      });
+    };
+    nativeShare.__abacusPreview = true;
+    Object.defineProperty(navigator, 'share', { value: nativeShare, configurable: true, writable: true });
+  }
+
+  post('ready', { url: location.href });
+};
+
+abacusPreviewRuntime();
+</script>
+    <meta charset="utf-8" />
+    <meta httpEquiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+    <title>Gestao Lacos</title>
+    <!-- The `react-native-web` recommended style reset: https://necolas.github.io/react-native-web/docs/setup/#root-element -->
+    <style id="expo-reset">
+      /* These styles make the body full-height */
+      html,
+      body {
+        height: 100%;
+      }
+      /* These styles disable body scrolling if you are using <ScrollView> */
+      body {
+        overflow: hidden;
+      }
+      /* These styles make the root element full-height */
+      #root {
+        display: flex;
+        height: 100%;
+        flex: 1;
+      }
+    </style>
+  <link rel="icon" href="/favicon.ico"/></head>
+
+  <body>
+    <!-- Use static rendering with Expo Router to support running without JavaScript. -->
+    <noscript> You need to enable JavaScript to run this app. </noscript>
+    <!-- The root element for your Expo app. -->
+    <div id="root"></div>
+  <script src="/_expo/static/js/web/__expo-metro-runtime-b6df207378fad70f7d5676de945fdb11.js" defer></script><script src="/_expo/static/js/web/__common-11528a91fcc68b71087297ecfa26fac1.js" defer></script><script src="/_expo/static/js/web/entry-327fe8cd624e8c49e1af44b87b5dfaee.js" defer></script>
+</body>
+</html>
